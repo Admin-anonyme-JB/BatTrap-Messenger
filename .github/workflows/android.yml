@@ -25,13 +25,64 @@ jobs:
         with:
           channel: stable
 
-      - name: Générer les fichiers Android
+      - name: Générer les fichiers Android et iOS
         run: |
-          flutter create --platforms=android --project-name=battrap_messenger --org=com.battrap /tmp/battrap_scaffold
+          flutter create --platforms=android,ios --project-name=battrap_messenger --org=com.battrap /tmp/battrap_scaffold
           cp -r /tmp/battrap_scaffold/android .
+          cp -r /tmp/battrap_scaffold/ios .
+
+      - name: Configurer les permissions Bluetooth et réseau
+        run: |
+          python3 - <<'PY'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          import plistlib
+
+          manifest = Path("android/app/src/main/AndroidManifest.xml")
+          tree = ET.parse(manifest)
+          root = tree.getroot()
+          android = "{http://schemas.android.com/apk/res/android}"
+          permissions = [
+              ("android.permission.INTERNET", None),
+              ("android.permission.ACCESS_NETWORK_STATE", None),
+              ("android.permission.ACCESS_WIFI_STATE", None),
+              ("android.permission.CHANGE_WIFI_MULTICAST_STATE", None),
+              ("android.permission.BLUETOOTH_SCAN", "neverForLocation"),
+              ("android.permission.BLUETOOTH_ADVERTISE", None),
+              ("android.permission.BLUETOOTH_CONNECT", None),
+              ("android.permission.BLUETOOTH", None),
+              ("android.permission.BLUETOOTH_ADMIN", None),
+              ("android.permission.ACCESS_FINE_LOCATION", None),
+          ]
+          existing = {node.get(android + "name") for node in root.findall("uses-permission")}
+          for name, flag in permissions:
+              if name not in existing:
+                  node = ET.Element("uses-permission", {android + "name": name})
+                  if flag:
+                      node.set(android + "usesPermissionFlags", flag)
+                  if name in ("android.permission.BLUETOOTH", "android.permission.BLUETOOTH_ADMIN"):
+                      node.set(android + "maxSdkVersion", "30")
+                  if name == "android.permission.ACCESS_FINE_LOCATION":
+                      node.set(android + "maxSdkVersion", "30")
+                  root.insert(0, node)
+          tree.write(manifest, encoding="utf-8", xml_declaration=True)
+
+          plist_path = Path("ios/Runner/Info.plist")
+          with plist_path.open("rb") as f:
+              data = plistlib.load(f)
+          data["NSBluetoothAlwaysUsageDescription"] = "BatTrap utilise le Bluetooth pour trouver et connecter les appareils à proximité."
+          data["NSBluetoothPeripheralUsageDescription"] = "BatTrap utilise le Bluetooth pour permettre aux appareils proches de se connecter."
+          data["NSLocalNetworkUsageDescription"] = "BatTrap utilise le réseau local pour échanger des messages et des fichiers sans Internet."
+          data["NSBonjourServices"] = ["_battrap-messenger._tcp"]
+          with plist_path.open("wb") as f:
+              plistlib.dump(data, f)
+          PY
 
       - name: Installer les dépendances
         run: flutter pub get
+
+      - name: Vérifier le code Dart
+        run: flutter analyze
 
       - name: Compiler l'APK
         run: flutter build apk --release

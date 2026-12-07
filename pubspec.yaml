@@ -1,7 +1,7 @@
 name: battrap_messenger
-description: Offline-first messaging application
+description: Offline-first peer-to-peer messaging application
 publish_to: 'none'
-version: 0.1.0+2
+version: 0.2.0+3
 
 environment:
   sdk: '>=3.0.0 <4.0.0'
@@ -10,6 +10,10 @@ dependencies:
   flutter:
     sdk: flutter
   shared_preferences: ^2.5.3
+  nearby: ^0.2.0
+  permission_handler: ^12.0.1
+  file_picker: ^10.3.7
+  path_provider: ^2.1.5
 
 dev_dependencies:
   flutter_test:

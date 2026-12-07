@@ -1,6 +1,12 @@
 import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:nearby/nearby.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:file_picker/file_picker.dart';
+import 'package:path_provider/path_provider.dart';
 
 const Color navy = Color(0xFF090D16);
 const Color panel = Color(0xFF111C2D);
@@ -184,11 +190,309 @@ class _ChatPageState extends State<ChatPage> {
     ]));
 }
 
-class NearbyPage extends StatelessWidget {
+class NearbyPage extends StatefulWidget {
   const NearbyPage({super.key});
-  @override Widget build(BuildContext context) => Center(child: Padding(padding: const EdgeInsets.all(25), child: Column(mainAxisAlignment: MainAxisAlignment.center, children: [
-    const Icon(Icons.radar, size: 85, color: blue), const SizedBox(height: 25),
-    const Text('Appareils à proximité', style: TextStyle(fontSize: 25, fontWeight: FontWeight.bold)), const SizedBox(height: 12),
-    Text('La découverte entre appareils sera activée dans une prochaine étape. Les conversations locales fonctionnent déjà sur cet appareil.', textAlign: TextAlign.center, style: TextStyle(color: Colors.grey[400]))
-  ])));
+  @override State<NearbyPage> createState() => _NearbyPageState();
+}
+
+class _NearbyPageState extends State<NearbyPage> {
+  late final NearbyService nearby;
+  StreamSubscription? discoverySub;
+  StreamSubscription? requestSub;
+  StreamSubscription? payloadSub;
+  List<Peer> peers = [];
+  final Map<String, Peer> connected = {};
+  final List<String> activity = [];
+  final TextEditingController message = TextEditingController();
+  bool running = false;
+  bool busy = false;
+  String status = 'Prêt à rechercher des appareils';
+
+  @override
+  void initState() {
+    super.initState();
+    nearby = NearbyService(localDisplayName: 'BatTrap-\${DateTime.now().millisecondsSinceEpoch % 10000}');
+    _listen();
+    _prepareStorage();
+  }
+
+  Future<void> _prepareStorage() async {
+    try {
+      nearby.storageDirectory = await getApplicationDocumentsDirectory();
+    } catch (e) {
+      debugPrint('Nearby storage setup: $e');
+    }
+  }
+
+  void _listen() {
+    discoverySub = nearby.discoveredPeersStream.listen((items) {
+      if (mounted) setState(() => peers = items);
+    });
+    requestSub = nearby.connectionRequestsStream.listen(_incomingRequest);
+    payloadSub = nearby.payloadReceivedStream.listen(_receivePayload);
+  }
+
+  Future<bool> _permissions() async {
+    if (Platform.isIOS) {
+      final result = await Permission.bluetooth.request();
+      return result.isGranted;
+    }
+    if (Platform.isAndroid) {
+      final results = await [
+        Permission.bluetoothScan,
+        Permission.bluetoothAdvertise,
+        Permission.bluetoothConnect,
+        Permission.locationWhenInUse,
+        Permission.nearbyWifiDevices,
+      ].request();
+      return results.values.every((p) => p.isGranted || p.isLimited);
+    }
+    return true;
+  }
+
+  Future<void> _start() async {
+    if (busy) return;
+    setState(() { busy = true; status = 'Vérification des autorisations…'; });
+    try {
+      final allowed = await _permissions();
+      if (!allowed) {
+        setState(() => status = 'Autorisation Bluetooth refusée. Active-la dans les paramètres.');
+        return;
+      }
+      await nearby.startAdvertising(
+        options: AdvertisingOptions(
+          serviceId: 'battrap-messenger',
+          strategy: DiscoveryStrategy.hybrid,
+          securityMode: SecurityMode.pinVerification,
+        ),
+      );
+      await nearby.startDiscovery(
+        options: const DiscoveryOptions(
+          serviceId: 'battrap-messenger',
+          strategy: DiscoveryStrategy.hybrid,
+        ),
+      );
+      if (mounted) setState(() { running = true; status = 'Recherche active • Bluetooth et réseau local'; });
+    } catch (e) {
+      if (mounted) setState(() => status = 'Impossible de démarrer : $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _stop() async {
+    try {
+      await nearby.stopDiscovery();
+      await nearby.stopAdvertising();
+    } catch (_) {}
+    if (mounted) setState(() { running = false; status = 'Recherche arrêtée'; });
+  }
+
+  Future<void> _incomingRequest(ConnectionRequest request) async {
+    if (!mounted) return;
+    final accepted = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (context) => AlertDialog(
+        title: const Text('Demande de connexion'),
+        content: Column(mainAxisSize: MainAxisSize.min, children: [
+          Text('\${request.peer.displayName} souhaite se connecter.'),
+          const SizedBox(height: 12),
+          const Text('Compare le code de sécurité affiché sur les deux téléphones avant d’accepter.'),
+          const SizedBox(height: 10),
+          SelectableText(request.authenticationPin, style: const TextStyle(fontSize: 26, fontWeight: FontWeight.bold, letterSpacing: 4)),
+        ]),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Refuser')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Code vérifié')),
+        ],
+      ),
+    );
+    if (accepted == true) {
+      await nearby.acceptConnection(request.peer.id);
+      if (mounted) setState(() {
+        connected[request.peer.id] = request.peer;
+        status = 'Connecté à \${request.peer.displayName}';
+        activity.insert(0, 'Connexion sécurisée : \${request.peer.displayName}');
+      });
+    } else {
+      await nearby.rejectConnection(request.peer.id);
+    }
+  }
+
+  Future<void> _connect(Peer peer) async {
+    if (busy || connected.containsKey(peer.id)) return;
+    setState(() { busy = true; status = 'Connexion à \${peer.displayName}…'; });
+    try {
+      await nearby.requestConnection(peer);
+      if (mounted) setState(() {
+        connected[peer.id] = peer;
+        status = 'Connexion demandée à \${peer.displayName}';
+        activity.insert(0, 'Connexion établie/demandée : \${peer.displayName}');
+      });
+    } catch (e) {
+      if (mounted) setState(() => status = 'Connexion impossible : $e');
+    } finally {
+      if (mounted) setState(() => busy = false);
+    }
+  }
+
+  Future<void> _sendText({bool toAll = false}) async {
+    final value = message.text.trim();
+    if (value.isEmpty || connected.isEmpty) return;
+    final packet = Uint8List.fromList(utf8.encode(jsonEncode({
+      'kind': toAll ? 'group-message' : 'message',
+      'text': value,
+      'sentAt': DateTime.now().toIso8601String(),
+      'sender': 'BatTrap',
+    })));
+    try {
+      if (toAll) {
+        await nearby.sendBytesToAll(packet);
+      } else {
+        final peer = connected.values.first;
+        await nearby.sendBytes(peer.id, packet);
+      }
+      if (mounted) setState(() {
+        activity.insert(0, '\${toAll ? 'Groupe' : 'Envoyé'} : $value');
+        message.clear();
+      });
+    } catch (e) {
+      if (mounted) setState(() => status = 'Échec de l’envoi : $e');
+    }
+  }
+
+  Future<void> _sendFile(Peer peer) async {
+    try {
+      final result = await FilePicker.platform.pickFiles(withData: false);
+      if (result == null || result.files.single.path == null) return;
+      final file = File(result.files.single.path!);
+      await nearby.sendFile(peer.id, file);
+      if (mounted) setState(() => activity.insert(0, 'Fichier envoyé à \${peer.displayName} : \${result.files.single.name}'));
+    } catch (e) {
+      if (mounted) setState(() => status = 'Transfert impossible : $e');
+    }
+  }
+
+  void _receivePayload(NearbyPayload payload) {
+    if (!mounted) return;
+    if (payload.type == PayloadType.bytes && payload.bytes != null) {
+      try {
+        final decoded = jsonDecode(utf8.decode(payload.bytes!)) as Map<String, dynamic>;
+        final text = decoded['text'] as String? ?? 'Message reçu';
+        setState(() => activity.insert(0, 'Reçu : $text'));
+      } catch (_) {
+        setState(() => activity.insert(0, 'Données reçues'));
+      }
+    } else if (payload.type == PayloadType.file && payload.file != null) {
+      setState(() => activity.insert(0, 'Fichier reçu : \${payload.file!.path}'));
+    }
+  }
+
+  Future<void> _createGroup() async {
+    if (connected.length < 2) {
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Connecte au moins deux appareils pour créer un groupe.')));
+      return;
+    }
+    final name = TextEditingController();
+    final value = await showDialog<String>(context: context, builder: (context) => AlertDialog(
+      title: const Text('Nouveau groupe'),
+      content: TextField(controller: name, autofocus: true, decoration: const InputDecoration(hintText: 'Nom du groupe')),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(context), child: const Text('Annuler')),
+        FilledButton(onPressed: () => Navigator.pop(context, name.text.trim()), child: const Text('Créer')),
+      ],
+    ));
+    name.dispose();
+    if (value != null && value.isNotEmpty && mounted) {
+      setState(() => activity.insert(0, 'Groupe créé : $value • \${connected.length} appareils connectés'));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Groupe « $value » prêt : les messages seront envoyés à tous les appareils connectés.')));
+    }
+  }
+
+  @override
+  void dispose() {
+    discoverySub?.cancel();
+    requestSub?.cancel();
+    payloadSub?.cancel();
+    message.dispose();
+    nearby.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.all(22),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const SizedBox(height: 12),
+      const Text('À proximité', style: TextStyle(fontSize: 28, fontWeight: FontWeight.bold)),
+      const SizedBox(height: 6),
+      Text(status, style: TextStyle(color: Colors.grey[400], fontSize: 12)),
+      const SizedBox(height: 16),
+      SizedBox(width: double.infinity, child: FilledButton.icon(
+        onPressed: busy ? null : (running ? _stop : _start),
+        icon: Icon(running ? Icons.stop : Icons.radar),
+        label: Text(running ? 'Arrêter la recherche' : 'Rechercher des appareils'),
+      )),
+      const SizedBox(height: 16),
+      Row(children: [
+        const Expanded(child: Text('APPAREILS DÉTECTÉS', style: TextStyle(color: Colors.grey, letterSpacing: 1.2, fontSize: 11))),
+        Text('\${peers.length}', style: const TextStyle(color: blue)),
+      ]),
+      const SizedBox(height: 8),
+      SizedBox(height: 135, child: peers.isEmpty
+        ? Center(child: Text('Aucun appareil détecté pour le moment.', style: TextStyle(color: Colors.grey[600])))
+        : ListView.builder(itemCount: peers.length, itemBuilder: (context, index) {
+            final peer = peers[index];
+            final isConnected = connected.containsKey(peer.id);
+            return ListTile(
+              dense: true,
+              leading: const CircleAvatar(backgroundColor: panel, child: Icon(Icons.phone_android, color: blue)),
+              title: Text(peer.displayName, maxLines: 1, overflow: TextOverflow.ellipsis),
+              subtitle: Text(peer.discoveredVia.name.toUpperCase()),
+              trailing: isConnected
+                ? const Icon(Icons.verified, color: Colors.greenAccent)
+                : TextButton(onPressed: busy ? null : () => _connect(peer), child: const Text('Connecter')),
+            );
+          })),
+      const Divider(color: Color(0xFF20344F)),
+      Row(children: [
+        const Expanded(child: Text('APPAREILS CONNECTÉS', style: TextStyle(color: Colors.grey, letterSpacing: 1.2, fontSize: 11))),
+        Text('\${connected.length}', style: const TextStyle(color: blue)),
+      ]),
+      Wrap(spacing: 8, children: connected.values.map((peer) => Chip(
+        label: Text(peer.displayName),
+        avatar: const Icon(Icons.lock, size: 15),
+        onDeleted: () async {
+          await nearby.disconnectPeer(peer.id);
+          if (mounted) setState(() => connected.remove(peer.id));
+        },
+      )).toList()),
+      Row(children: [
+        const Expanded(child: Text('MESSAGES ET GROUPES', style: TextStyle(color: Colors.grey, letterSpacing: 1.2, fontSize: 11))),
+        TextButton.icon(onPressed: _createGroup, icon: const Icon(Icons.group_add, size: 17), label: const Text('Groupe')),
+      ]),
+      Row(children: [
+        Expanded(child: TextField(controller: message, minLines: 1, maxLines: 3,
+          decoration: const InputDecoration(hintText: 'Message aux appareils connectés…'))),
+        IconButton(onPressed: () => _sendText(), icon: const Icon(Icons.send, color: blue)),
+        IconButton(onPressed: connected.isEmpty ? null : () => _sendText(toAll: true), icon: const Icon(Icons.groups, color: blue)),
+      ]),
+      if (connected.isNotEmpty)
+        Wrap(spacing: 8, children: connected.values.map((peer) => ActionChip(
+          avatar: const Icon(Icons.attach_file, size: 16),
+          label: Text('Fichier • \${peer.displayName}'),
+          onPressed: () => _sendFile(peer),
+        )).toList()),
+      const SizedBox(height: 8),
+      const Text('ACTIVITÉ', style: TextStyle(color: Colors.grey, letterSpacing: 1.2, fontSize: 11)),
+      const SizedBox(height: 6),
+      Expanded(child: activity.isEmpty
+        ? Center(child: Text('Les messages et transferts apparaîtront ici.', style: TextStyle(color: Colors.grey[600], fontSize: 12)))
+        : ListView.builder(itemCount: activity.length, itemBuilder: (_, i) => Padding(
+            padding: const EdgeInsets.symmetric(vertical: 4),
+            child: Text(activity[i], style: const TextStyle(fontSize: 12)),
+          ))),
+    ]),
+  );
 }

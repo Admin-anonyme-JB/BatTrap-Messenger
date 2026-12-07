@@ -355,7 +355,8 @@ class _NearbyPageState extends State<NearbyPage> {
         await nearby.sendBytes(peer.id, packet);
       }
       if (mounted) setState(() {
-        activity.insert(0, '\${toAll ? 'Groupe' : 'Envoyé'} : $value');
+        final label = toAll ? 'Groupe' : 'Envoyé';
+        activity.insert(0, '$label : $value');
         message.clear();
       });
     } catch (e) {

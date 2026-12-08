@@ -38,6 +38,8 @@ jobs:
           from pathlib import Path
           import plistlib
 
+          ET.register_namespace("android", "http://schemas.android.com/apk/res/android")
+
           manifest = Path("android/app/src/main/AndroidManifest.xml")
           tree = ET.parse(manifest)
           root = tree.getroot()
@@ -78,6 +80,11 @@ jobs:
               embedding.set(android + "name", "flutterEmbedding")
           embedding.set(android + "value", "2")
           tree.write(manifest, encoding="utf-8", xml_declaration=True)
+          manifest_text = manifest.read_text(encoding="utf-8")
+          if 'android:name="flutterEmbedding"' not in manifest_text or 'android:value="2"' not in manifest_text:
+              raise RuntimeError("La déclaration Android v2 est absente ou mal sérialisée")
+          print("Manifeste Android v2 vérifié :")
+          print(manifest_text)
 
           plist_path = Path("ios/Runner/Info.plist")
           with plist_path.open("rb") as f:

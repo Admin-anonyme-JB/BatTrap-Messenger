@@ -8,6 +8,7 @@ import 'package:nearby/nearby.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:file_picker/file_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'services/local_database.dart';
 
 const Color navy = Color(0xFF090D16);
 const Color panel = Color(0xFF111C2D);
@@ -61,20 +62,42 @@ class _HomeScreenState extends State<HomeScreen> {
   bool loading = true;
   String username = 'Utilisateur BatTrap';
   List<ChatThread> chats = [];
+  LocalDatabase? database;
 
   @override void initState() { super.initState(); _load(); }
   Future<void> _load() async {
     final prefs = await SharedPreferences.getInstance();
-    final raw = prefs.getString('battrap_chats');
-    if (raw != null) {
-      try { chats = (jsonDecode(raw) as List<dynamic>).whereType<Map<String, dynamic>>().map(ChatThread.fromJson).toList(); } catch (_) { chats = []; }
+    final localDatabase = await LocalDatabase.open();
+    database = localDatabase;
+    final migrated = prefs.getBool('battrap_sqlite_migrated') ?? false;
+    if (!migrated) {
+      final raw = prefs.getString('battrap_chats');
+      if (raw != null) {
+        try {
+          chats = (jsonDecode(raw) as List<dynamic>)
+              .whereType<Map<String, dynamic>>()
+              .map(ChatThread.fromJson)
+              .toList();
+        } catch (_) {
+          chats = [];
+        }
+      }
+      await localDatabase.saveChats(chats);
+      await prefs.setBool('battrap_sqlite_migrated', true);
+    } else {
+      chats = await localDatabase.loadChats();
     }
     if (!mounted) return;
-    setState(() { username = prefs.getString('battrap_username') ?? username; loading = false; });
+    setState(() {
+      username = prefs.getString('battrap_username') ?? username;
+      loading = false;
+    });
   }
   Future<void> _save() async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString('battrap_chats', jsonEncode(chats.map((c) => c.toJson()).toList()));
+    final localDatabase = database;
+    if (localDatabase != null) {
+      await localDatabase.saveChats(chats);
+    }
   }
   Future<void> _newChat() async {
     final controller = TextEditingController();

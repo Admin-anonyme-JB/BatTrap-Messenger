@@ -1,7 +1,7 @@
 import 'package:path/path.dart' as p;
 import 'package:sqflite/sqflite.dart';
 
-import '../main.dart';
+import '../models/chat_models.dart';
 
 class LocalDatabase {
   LocalDatabase._(this._database);

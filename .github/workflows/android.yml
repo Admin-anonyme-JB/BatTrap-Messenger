@@ -65,6 +65,18 @@ jobs:
                   if name == "android.permission.ACCESS_FINE_LOCATION":
                       node.set(android + "maxSdkVersion", "30")
                   root.insert(0, node)
+          application = root.find("application")
+          if application is None:
+              raise RuntimeError("Balise <application> introuvable dans AndroidManifest.xml")
+          embedding = None
+          for node in application.findall("meta-data"):
+              if node.get(android + "name") == "flutterEmbedding":
+                  embedding = node
+                  break
+          if embedding is None:
+              embedding = ET.SubElement(application, "meta-data")
+              embedding.set(android + "name", "flutterEmbedding")
+          embedding.set(android + "value", "2")
           tree.write(manifest, encoding="utf-8", xml_declaration=True)
 
           plist_path = Path("ios/Runner/Info.plist")

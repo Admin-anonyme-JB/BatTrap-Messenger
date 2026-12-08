@@ -5,6 +5,7 @@ on:
   push:
     branches:
       - main
+      - feature/hybrid-messenger-foundation
 
 jobs:
   build:
